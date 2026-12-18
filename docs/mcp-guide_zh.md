@@ -103,6 +103,19 @@ args = ["mcp"]
 
 ---
 
+### 同一个前台窗口分多轮采集（微软 Procmon + MCP 离线分析）
+
+在普通 PowerShell 7 运行 `& 'C:\github\openprocmon\scripts\Start-ProcmonSession.ps1'`。脚本检查本机
+`C:\tools\sysinternals\Procmon64.exe` 的微软签名，只为该图形程序请求 UAC。新窗口以
+`/NoConnect` 启动，不自动记录；已有窗口不改变状态。首次许可由用户阅读确认。
+
+1. 先结束其他实时捕获。确认窗口处于暂停状态，按 Ctrl+L 核对过滤器，只保留授权 PID 的 Include 规则。
+   若不希望保留被过滤的事件，采集前选 Filter → Drop Filtered Events（不可恢复）。这不是内核级隔离。
+2. Ctrl+E 开始，执行动作，再按 Ctrl+E 停止。Ctrl+S 仅保存过滤后显示的事件为原生 PML。确认保存后再 Ctrl+X 清空，下一轮重新核对 PID。
+3. 保持窗口打开，后续轮次通常不需要再次提权。窗口关闭、注销或重启后须重新运行脚本。
+   提供已保存的 `pml_path` 给 MCP，先用 `pml_info` 验证格式。手动模式不使用 `capture` / `start_capture`，
+   不与它们共享权限，也没有 MCP 的自动停止或单进程校验。
+
 ## 3. agent 能做什么(工具)
 
 这些不用你手动调,agent 会调。列在这里只是让你知道能让它干什么。

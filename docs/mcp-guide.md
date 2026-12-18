@@ -115,6 +115,17 @@ Same shape — a stdio server with `command` + `args`:
 
 ---
 
+### Repeated manual runs in a single Sysinternals Procmon window
+
+On this workstation run `& 'C:\github\openprocmon\scripts\Start-ProcmonSession.ps1'` in ordinary PowerShell 7.
+The launcher checks the Microsoft signature on `C:\tools\sysinternals\Procmon64.exe` and requests UAC
+only for the GUI. A new window starts paused (`/NoConnect`); existing windows are left alone.
+Stop any other live capture first. While paused, review PID filters (Ctrl+L) and enable **Drop Filtered Events**
+if excluded events should be discarded. Use Ctrl+E to start/stop. Save displayed events as native PML
+(Ctrl+S) before clearing (Ctrl+X). Recheck the PID each round. Keep this window open to avoid repeated UAC.
+Closing the GUI, signing out, or rebooting ends the session. Give MCP only the saved file path and verify
+it with `pml_info`. Manual runs do not inherit MCP limits or share elevation with MCP capture tools.
+
 ## 3. What the agent can do (the tools)
 
 You don't call these by hand — the agent does. This is just so you know what to

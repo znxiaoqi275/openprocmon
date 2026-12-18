@@ -28,6 +28,8 @@ use crate::scope::PidScope;
 pub struct TargetSpec {
     pub process_names: Vec<String>,
     pub pids: Vec<u32>,
+    /// MCP-only: pin a single non-elevated process by its creation FILETIME.
+    pub expected_created: Option<i64>,
     pub include_children: bool,
     pub launch: Option<Vec<String>>,
     pub monitors: MonitorFlags,
@@ -39,6 +41,7 @@ impl Default for TargetSpec {
         TargetSpec {
             process_names: Vec::new(),
             pids: Vec::new(),
+            expected_created: None,
             include_children: true,
             launch: None,
             monitors: MonitorFlags::PROCESS
@@ -125,6 +128,14 @@ impl CaptureSession {
         limits: CaptureLimits,
         out_path: impl Into<PathBuf>,
     ) -> Result<Self> {
+        if spec.expected_created.is_some()
+            && (spec.pids.len() != 1
+                || !spec.process_names.is_empty()
+                || spec.include_children
+                || spec.launch.is_some())
+        {
+            return Err(procmon_sdk::Error::Parse("expected one fixed PID".into()));
+        }
         let out_path = out_path.into();
         let mut controller = MonitorController::connect_with_driver(loader)?;
         if spec.monitors.contains(MonitorFlags::NETWORK) {
@@ -163,6 +174,7 @@ impl CaptureSession {
                     controller,
                     rx,
                     scope,
+                    spec.expected_created,
                     filter,
                     monitors,
                     limits,
@@ -248,12 +260,18 @@ fn category_selected(class: EventClass, monitors: MonitorFlags) -> bool {
     }
 }
 
+fn matches_instance(created: i64, info: &procmon_sdk::ProcessInfo) -> bool {
+    // Exact Medium IL only. Missing identity data never widens a capture.
+    info.create_time == created && created > 0 && info.integrity_rid == Some(0x2000)
+}
+
 /// The relay thread body: drain events into the scoped, filtered PML writer.
 #[allow(clippy::too_many_arguments)]
 fn run_capture(
     mut controller: MonitorController,
     rx: crossbeam_channel::Receiver<Event>,
     mut scope: PidScope,
+    expected_created: Option<i64>,
     filter: Option<Expr>,
     monitors: MonitorFlags,
     limits: CaptureLimits,
@@ -294,6 +312,19 @@ fn run_capture(
                 if ev.pid() != own_pid
                     && category_selected(ev.class(), monitors)
                     && scope.contains(&ev)
+                    && expected_created.is_none_or(|created| {
+                        // Process Create may embed a child's full command line.
+                        let selected = match ev.class() {
+                            EventClass::Process => {
+                                ev.notify_type() != procmon_sdk::kernel_types::proc_notify::CREATE
+                            }
+                            EventClass::Registry | EventClass::File => true,
+                            _ => false,
+                        };
+                        selected && ev.process().is_some_and(|p| {
+                            p.info.pid == ev.pid() && matches_instance(created, &p.info)
+                        })
+                    })
                     && filter.as_ref().is_none_or(|f| f.matches(&ev))
                 {
                     writer.push_event(&ev);
@@ -309,16 +340,32 @@ fn run_capture(
     };
 
     controller.stop();
-    // Carry the full process table (pre-existing, event-silent processes
-    // included — their INIT seeds never surface as events) so parent chains
-    // survive when the PML is reopened.
-    writer.stamp_processes(controller.processes());
+    // push_event already interns retained processes. Only ordinary CLI captures
+    // need silent processes to preserve the full parent tree.
+    if expected_created.is_none() {
+        writer.stamp_processes(controller.processes());
+    }
     writer.finish_live_to_path(&out_path)?;
     Ok(CaptureOutcome {
         pml_path: out_path.to_string_lossy().into_owned(),
         events_written: written,
         stopped_reason: reason,
     })
+}
+
+#[test]
+fn instance_filter_rejects_pid_reuse_and_missing_or_high_integrity() {
+    let mut info = procmon_sdk::ProcessInfo {
+        create_time: 42,
+        integrity_rid: Some(0x2000),
+        ..Default::default()
+    };
+    assert!(matches_instance(42, &info));
+    assert!(!matches_instance(43, &info));
+    info.integrity_rid = None;
+    assert!(!matches_instance(42, &info));
+    info.integrity_rid = Some(0x3000);
+    assert!(!matches_instance(42, &info));
 }
 
 /// Spawns a process (argv) and returns its pid, or `None` on failure.

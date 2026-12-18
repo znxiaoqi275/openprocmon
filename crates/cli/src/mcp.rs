@@ -1,5 +1,5 @@
 //! The `procmon-cli mcp` server: an rmcp stdio server exposing capture +
-//! PML-analysis tools, 1:1 with the CLI subcommands and returning the same core
+//! PML-analysis tools. Live MCP capture is narrower than the manual CLI. Analysis returns the same core
 //! JSON shapes. Stateful — running captures are held by `session_id` so analysis
 //! tools can reference a just-finished capture without a file path.
 //!
@@ -25,15 +25,7 @@ use serde::Deserialize;
 /// A capture session's output PML path and (while running) its backend.
 struct Session {
     pml_path: String,
-    backend: Option<Backend>,
-}
-
-/// Background capture implementation: in-process when the server is elevated, or
-/// an elevated worker driven over a pipe when it is not.
-enum Backend {
-    InProcess(core::CaptureSession),
-    #[cfg(windows)]
-    Elevated(crate::orchestrate::WorkerLink),
+    backend: Option<crate::orchestrate::WorkerLink>,
 }
 
 #[derive(Clone)]
@@ -78,48 +70,64 @@ struct Source {
 type FilterExpr = Option<String>;
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct CaptureArgs {
-    /// Target process names (empty = whole system).
-    #[serde(default)]
-    process_names: Vec<String>,
-    #[serde(default)]
-    pids: Vec<u32>,
-    /// Follow child processes of the targets (default true).
-    #[serde(default = "default_true")]
-    include_children: bool,
-    /// Optional command to launch before capturing.
-    #[serde(default)]
-    launch: Option<String>,
-    /// Sources: any of process/file/registry/network (default all).
-    #[serde(default)]
+    /// Exactly one existing, authorized, non-elevated PID in this logon session.
+    pids: [u32; 1],
+    /// Explicit sources: process, file, registry. No network or descendants.
     monitors: Vec<String>,
-    /// Optional capture-time filter expression.
-    #[serde(default)]
-    filter: FilterExpr,
-    #[serde(default = "default_duration")]
-    duration_seconds: u64,
+    /// Seconds (1..120). Default 10 for capture, 120 for start_capture.
+    duration_seconds: Option<u64>,
+    /// Event data budget in MiB (1..128).
     #[serde(default = "default_max_mb")]
     max_mb: usize,
+    /// One-shot preview rows (0..1000); not used for start_capture.
     #[serde(default = "default_sample")]
     sample: usize,
 }
 
-#[derive(Deserialize, JsonSchema)]
-struct StartArgs {
-    #[serde(default)]
-    process_names: Vec<String>,
-    #[serde(default)]
-    pids: Vec<u32>,
-    #[serde(default = "default_true")]
-    include_children: bool,
-    #[serde(default)]
-    launch: Option<String>,
-    #[serde(default)]
-    monitors: Vec<String>,
-    #[serde(default)]
-    filter: FilterExpr,
-    #[serde(default = "default_max_mb")]
-    max_mb: usize,
+impl CaptureArgs {
+    fn validate(&self, default_seconds: u64) -> Result<u64, McpError> {
+        let seconds = self.duration_seconds.unwrap_or(default_seconds);
+        if !(1..=120).contains(&seconds) || !(1..=128).contains(&self.max_mb) || self.sample > 1000 {
+            return Err(McpError::invalid_params(
+                "expected 1..120 seconds, 1..128 MiB and at most 1000 sample rows", None,
+            ));
+        }
+        if !(1..=3).contains(&self.monitors.len())
+            || self.monitors.iter().any(|m| !matches!(m.as_str(), "file" | "registry" | "process"))
+        {
+            return Err(McpError::invalid_params("select file, registry or process explicitly", None));
+        }
+        Ok(seconds)
+    }
+
+    // No caller-controlled launch, path, names, filter expression or arbitrary
+    // worker arguments cross the UAC boundary. Filter during offline analysis.
+    fn start(self, default_seconds: u64) -> Result<(crate::orchestrate::WorkerLink, String), McpError> {
+        let seconds = self.validate(default_seconds)?;
+        let created = crate::target::creation_time(self.pids[0])
+            .map_err(|e| McpError::invalid_params(format!("target rejected: {e}"), None))?;
+        let path = temp_pml();
+        let mut args = crate::build_worker_args(
+            &[], &self.pids, false, None, &self.monitors, seconds, self.max_mb,
+            std::path::Path::new(&path), None,
+        );
+        args.extend(["--expected-created".into(), created.to_string()]);
+        let mut link = crate::orchestrate::launch_worker(&crate::orchestrate::pipe_name(0), args)
+            .map_err(internal)?;
+        if link.read_started().map_err(internal)?.as_deref() != Some(path.as_str()) {
+            return Err(internal("worker did not confirm capture startup"));
+        }
+        Ok((link, path))
+    }
+}
+
+fn finish(mut link: crate::orchestrate::WorkerLink, path: &str) -> Result<(u64, String), McpError> {
+    match link.read_done().map_err(internal)? {
+        Some((events, reason, reported)) if reported == path => Ok((events, reason)),
+        _ => Err(internal("worker did not confirm capture completion")),
+    }
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -258,11 +266,8 @@ struct ExportArgs {
 fn default_true() -> bool {
     true
 }
-fn default_duration() -> u64 {
-    10
-}
 fn default_max_mb() -> usize {
-    512
+    128
 }
 fn default_sample() -> usize {
     100
@@ -290,96 +295,21 @@ impl ProcmonServer {
     }
 
     #[tool(
-        description = "Capture process/file/registry/network activity to a PML for a fixed \
-        duration, then return a session_id, summary and a sample of events. Targets are by \
-        process name (+children) and/or pid; an optional command is launched first. \
-        Live capture requires Administrator."
+        description = "Capture one authorized local PID (no launch or descendants). Requires UAC. \
+        Request process/file/registry explicitly. Use query_events for filtering after capture."
     )]
     async fn capture(
         &self,
         Parameters(a): Parameters<CaptureArgs>,
     ) -> Result<CallToolResult, McpError> {
-        // Validate the filter before any UAC prompt.
-        parse_filter_opt(&a.filter)?;
-        let elevated = crate::elevate::is_elevated();
-        let out = temp_pml();
-        let out2 = out.clone();
-        let CaptureArgs {
-            process_names,
-            pids,
-            include_children,
-            launch,
-            monitors,
-            filter,
-            duration_seconds,
-            max_mb,
-            sample,
-        } = a;
-        let max_bytes = max_mb * 1024 * 1024;
-        let (pml_path, events_written, stopped_reason) =
-            tokio::task::spawn_blocking(move || -> Result<(String, usize, String), String> {
-                if elevated {
-                    let spec = core::TargetSpec {
-                        process_names: process_names.clone(),
-                        pids: pids.clone(),
-                        include_children,
-                        launch: launch
-                            .clone()
-                            .map(|s| s.split_whitespace().map(str::to_string).collect()),
-                        monitors: core::parse_monitors(&monitors),
-                        filter: filter.as_deref().map(core::parse_filter).transpose()?,
-                    };
-                    let limits = core::CaptureLimits {
-                        max_bytes,
-                        duration: Some(std::time::Duration::from_secs(duration_seconds)),
-                    };
-                    let o = core::capture(crate::make_loader(), spec, limits, &out2)
-                        .map_err(|e| crate::loader::describe_error(&e))?;
-                    Ok((
-                        o.pml_path,
-                        o.events_written,
-                        format!("{:?}", o.stopped_reason),
-                    ))
-                } else {
-                    #[cfg(windows)]
-                    {
-                        let args = crate::build_worker_args(
-                            &process_names,
-                            &pids,
-                            include_children,
-                            launch.as_deref(),
-                            &monitors,
-                            duration_seconds,
-                            max_mb,
-                            std::path::Path::new(&out2),
-                            filter.as_deref(),
-                            false,
-                        );
-                        let mut link = crate::orchestrate::launch_worker(
-                            &crate::orchestrate::pipe_name(0),
-                            args,
-                        )
-                        .map_err(|e| e.to_string())?;
-                        // Read the worker's terminal Done (or EOF on exit); the
-                        // child handle is unreliable to wait on.
-                        match link.read_done().map_err(|e| e.to_string())? {
-                            Some((events, reason, pml_path)) => {
-                                Ok((pml_path, events as usize, reason))
-                            }
-                            None => {
-                                let reader = core::open_pml(&out2).map_err(|e| e.to_string())?;
-                                let count = core::pml_info(&reader).event_count as usize;
-                                Ok((out2.clone(), count, "Duration".to_string()))
-                            }
-                        }
-                    }
-                    #[cfg(not(windows))]
-                    Err("self-elevation is only supported on Windows".into())
-                }
-            })
-            .await
-            .map_err(internal)?
-            .map_err(internal)?;
+        let sample = a.sample;
+        let (pml_path, events_written, stopped_reason) = tokio::task::spawn_blocking(move || {
+            let (link, path) = a.start(10)?;
+            let (count, reason) = finish(link, &path)?;
+            Ok::<_, McpError>((path, count, reason))
+        })
+        .await
+        .map_err(internal)??;
 
         let id = self.store_finished(pml_path.clone());
         let pml = pml_path.clone();
@@ -416,82 +346,16 @@ impl ProcmonServer {
     }
 
     #[tool(
-        description = "Start a background capture (no duration limit) and return its session_id. \
-        Stop it with stop_capture, then analyze by session_id. Live capture requires Administrator."
+        description = "Start a bounded capture of one authorized PID; UAC required. No launch or \
+        descendants. Always call stop_capture to collect the result, even after the limit."
     )]
     async fn start_capture(
         &self,
-        Parameters(a): Parameters<StartArgs>,
+        Parameters(a): Parameters<CaptureArgs>,
     ) -> Result<CallToolResult, McpError> {
-        // Validate the filter before any UAC prompt.
-        parse_filter_opt(&a.filter)?;
-        let out = temp_pml();
-        let elevated = crate::elevate::is_elevated();
-        let out2 = out.clone();
-        let StartArgs {
-            process_names,
-            pids,
-            include_children,
-            launch,
-            monitors,
-            filter,
-            max_mb,
-        } = a;
-        let max_bytes = max_mb * 1024 * 1024;
-        let (backend, pml) =
-            tokio::task::spawn_blocking(move || -> Result<(Backend, String), String> {
-                if elevated {
-                    let spec = core::TargetSpec {
-                        process_names: process_names.clone(),
-                        pids: pids.clone(),
-                        include_children,
-                        launch: launch
-                            .clone()
-                            .map(|s| s.split_whitespace().map(str::to_string).collect()),
-                        monitors: core::parse_monitors(&monitors),
-                        filter: filter.as_deref().map(core::parse_filter).transpose()?,
-                    };
-                    let limits = core::CaptureLimits {
-                        max_bytes,
-                        duration: None,
-                    };
-                    let s = core::CaptureSession::start(crate::make_loader(), spec, limits, &out2)
-                        .map_err(|e| crate::loader::describe_error(&e))?;
-                    let p = s.pml_path().to_string_lossy().into_owned();
-                    Ok((Backend::InProcess(s), p))
-                } else {
-                    #[cfg(windows)]
-                    {
-                        let args = crate::background_worker_args(
-                            &process_names,
-                            &pids,
-                            include_children,
-                            launch.as_deref(),
-                            &monitors,
-                            max_mb,
-                            std::path::Path::new(&out2),
-                            filter.as_deref(),
-                        );
-                        let mut link = crate::orchestrate::launch_worker(
-                            &crate::orchestrate::pipe_name(0),
-                            args,
-                        )
-                        .map_err(|e| e.to_string())?;
-                        // The worker's first message (sent while alive) is the
-                        // real PML path.
-                        let p = link
-                            .read_started()
-                            .map_err(|e| e.to_string())?
-                            .unwrap_or_else(|| out2.clone());
-                        Ok((Backend::Elevated(link), p))
-                    }
-                    #[cfg(not(windows))]
-                    Err("self-elevation is only supported on Windows".into())
-                }
-            })
+        let (backend, pml) = tokio::task::spawn_blocking(move || a.start(120))
             .await
-            .map_err(internal)?
-            .map_err(internal)?;
+            .map_err(internal)??;
 
         let id = self.next_id();
         self.sessions.lock().unwrap().insert(
@@ -519,51 +383,24 @@ impl ProcmonServer {
         let Some(backend) = backend else {
             return json(&serde_json::json!({ "stopped": false, "note": "already stopped" }));
         };
-        let body: Result<serde_json::Value, String> =
-            tokio::task::spawn_blocking(move || match backend {
-                Backend::InProcess(s) => {
-                    let o = s.stop().map_err(|e| e.to_string())?;
-                    Ok(serde_json::json!({
-                        "events_written": o.events_written,
-                        "stopped_reason": format!("{:?}", o.stopped_reason),
-                        "pml_path": o.pml_path,
-                    }))
-                }
-                #[cfg(windows)]
-                Backend::Elevated(mut link) => {
-                    // Signal the worker to finalize, then read its terminal Done
-                    // (or EOF on exit). The child handle is unreliable to wait on.
-                    link.send_stop().ok();
-                    match link.read_done().map_err(|e| e.to_string())? {
-                        Some((events, reason, path)) => Ok(serde_json::json!({
-                            "events_written": events,
-                            "stopped_reason": reason,
-                            "pml_path": path,
-                        })),
-                        None => {
-                            let reader = core::open_pml(&pml_path).map_err(|e| e.to_string())?;
-                            let count = core::pml_info(&reader).event_count;
-                            Ok(serde_json::json!({
-                                "events_written": count,
-                                "stopped_reason": "Manual",
-                                "pml_path": pml_path,
-                            }))
-                        }
-                    }
-                }
-            })
-            .await
-            .map_err(internal)?;
-        let body = body.map_err(internal)?;
+        let (count, reason, path) = tokio::task::spawn_blocking(move || {
+            let mut link = backend;
+            // A duration/size-limited worker may already have sent Done and exited.
+            let _ = link.send_stop();
+            let (count, reason) = finish(link, &pml_path)?;
+            Ok::<_, McpError>((count, reason, pml_path))
+        })
+        .await
+        .map_err(internal)??;
         json(&serde_json::json!({
             "stopped": true,
-            "events_written": body["events_written"],
-            "stopped_reason": body["stopped_reason"],
-            "pml_path": body["pml_path"],
+            "events_written": count,
+            "stopped_reason": reason,
+            "pml_path": path,
         }))
     }
 
-    #[tool(description = "Whether a capture session is still running, and its output path.")]
+    #[tool(description = "Whether stop_capture is still required (running), not worker liveness, and the output path.")]
     async fn capture_status(
         &self,
         Parameters(a): Parameters<SessionId>,
@@ -814,7 +651,7 @@ impl ProcmonServer {
     }
 
     #[tool(
-        description = "The filter vocabulary for query_events / capture filters: exact column \
+        description = "The filter vocabulary for query_events / export filters: exact column \
         names (each with a description), structured extension fields (network endpoints — \
         RemoteAddress / RemotePort / NetBytes / …; file CreateFile — Disposition / OpenResult), \
         relations, and per-category operation names. \
@@ -834,7 +671,7 @@ impl ProcmonServer {
             "elevated": crate::elevate::is_elevated(),
             "driver_running": running,
             "tools": crate::elevate::capability_matrix(),
-            "note": "Live capture needs admin; when unelevated the capture tools auto-RunAs (UAC). PML analysis never needs elevation.",
+            "note": "Use a non-elevated MCP. One PID per capture, with Windows UAC. PML analysis needs no elevation.",
         }))
     }
 }
@@ -1047,6 +884,41 @@ fn json<T: serde::Serialize>(value: &T) -> Result<CallToolResult, McpError> {
 /// Wraps any displayable error as an MCP internal error.
 fn internal<E: std::fmt::Display>(e: E) -> McpError {
     McpError::internal_error(e.to_string(), None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_schema_rejects_ambiguous_scope_and_launch() {
+        for input in [
+            r#"{"monitors":["file"]}"#,
+            r#"{"pids":[],"monitors":["file"]}"#,
+            r#"{"pids":[42,43],"monitors":["file"]}"#,
+            r#"{"pids":[42],"monitors":["file"],"launch":"cmd"}"#,
+            r#"{"pids":[42],"monitors":["file"],"include_children":true}"#,
+        ] {
+            assert!(serde_json::from_str::<CaptureArgs>(input).is_err());
+        }
+    }
+
+    #[test]
+    fn limits_and_sources_are_checked_before_uac() {
+        let mut args: CaptureArgs =
+            serde_json::from_str(r#"{"pids":[42],"monitors":["file"]}"#).unwrap();
+        assert_eq!(args.validate(10).unwrap(), 10);
+        args.duration_seconds = Some(121);
+        assert!(args.validate(10).is_err());
+        args.duration_seconds = Some(120);
+        args.max_mb = usize::MAX;
+        assert!(args.validate(120).is_err());
+        args.max_mb = 128;
+        args.monitors = vec!["network".into()];
+        assert!(args.validate(120).is_err());
+        args.monitors.clear();
+        assert!(args.validate(120).is_err());
+    }
 }
 
 /// A unique temp `.PML` path for a capture's output.

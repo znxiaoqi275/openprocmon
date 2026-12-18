@@ -100,10 +100,18 @@ Same shape — a stdio server with `command` + `args`:
 
 - **Analysis only** (read a `.PML`): no Administrator needed — just run your
   client normally and tell the agent which `.PML` to open.
-- **Live capture**: the *server process* must run **elevated** and the driver must
-  be installed. Either launch the whole client from an elevated shell, or run
-  `procmon-cli capture …` yourself from an elevated terminal and then hand the
-  resulting `.PML` to the agent (recommended — keeps the agent side unprivileged).
+- **Live capture in this fork**: keep the client and MCP unelevated. Obtain explicit
+  consent for the target and scope. Windows UAC is requested for each capture;
+  no persistent helper is installed. One existing non-elevated PID in the same
+  logon and session is required. Example arguments (replace the placeholder PID):
+  `{"pids":[1234],"monitors":["file"],"duration_seconds":10,"max_mb":32}`.
+  Choose from `file`, `registry`, `process`; no launch, names, descendants, network
+  or capture-time filters. Use `query_events` afterwards. Limits: 1–120 seconds,
+  1–128 MiB of event data (not final file size).
+- **Scope**: the driver still observes system activity. Retained events require
+  matching PID, process creation time and Medium integrity. PML omits the full
+  process table but can contain sensitive paths, command lines, host details,
+  kernel modules and stack frames. Manual CLI and GUI policies are unchanged.
 
 ---
 
@@ -137,8 +145,8 @@ ask for.
 - **`start_capture`** / **`stop_capture`** — a background session you start and
   stop.
 - **`export`** — write a (filtered) capture out as PML / CSV / XML.
-- **`driver_status`** / **`capture_status`** — is the driver/elevation ready; is a
-  session still running.
+- **`driver_status`** / **`capture_status`** — driver availability and whether a
+  session still needs `stop_capture` to collect its result, even after a limit.
 
 ---
 

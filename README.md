@@ -216,6 +216,8 @@ In the GUI, use **File ▸ Open** to load a `.PML`.
 
 ## MCP / Skill
 
+> **Fork:** live MCP capture is limited to one existing, authorized PID per UAC confirmation. See [scope and limits](docs/mcp-guide.md#capture-vs-analyze-and-elevation). Manual CLI examples below do not describe MCP permissions.
+
 `procmon-cli` is a command-line and **MCP** front-end that lets an AI agent drive
 OpenProcMon is a capture-then-analyze tool: a capture writes a `.PML`, and every
 analysis reads one. The single `query` primitive (filter + group-by) answers the

@@ -18,6 +18,7 @@ mod ipc;
 mod loader;
 mod mcp;
 mod orchestrate;
+mod target;
 mod worker;
 
 #[derive(Parser)]
@@ -72,6 +73,9 @@ enum Command {
         /// this pipe by an unelevated parent. Not for direct use.
         #[arg(long = "control-pipe", hide = true)]
         control_pipe: Option<String>,
+        /// Internal: restrict MCP events to this process creation FILETIME.
+        #[arg(long, hide = true, requires = "control_pipe")]
+        expected_created: Option<i64>,
         /// Internal: parent pid for orphan-protection wait (worker mode only).
         #[arg(long = "parent-pid", hide = true)]
         parent_pid: Option<u32>,
@@ -226,6 +230,7 @@ fn run() -> Result<()> {
             out,
             sample,
             control_pipe,
+            expected_created,
             parent_pid,
         } => cmd_capture(
             names,
@@ -239,6 +244,7 @@ fn run() -> Result<()> {
             out,
             sample,
             control_pipe,
+            expected_created,
             parent_pid,
         ),
         Command::Summary { src, top } => print(&core::summary(&src.open()?, top)),
@@ -347,6 +353,7 @@ fn cmd_capture(
     out: Option<PathBuf>,
     sample: usize,
     control_pipe: Option<String>,
+    expected_created: Option<i64>,
     parent_pid: Option<u32>,
 ) -> Result<()> {
     let out_path = out.unwrap_or_else(|| {
@@ -364,6 +371,7 @@ fn cmd_capture(
         Ok(core::TargetSpec {
             process_names: names.clone(),
             pids: pids.clone(),
+            expected_created,
             include_children: !no_children,
             launch: launch.clone().map(|s| shell_words(&s)),
             monitors: core::parse_monitors(&monitor),
@@ -401,7 +409,6 @@ fn cmd_capture(
         max_mb,
         &out_path,
         filter.as_deref(),
-        /*background=*/ false,
     );
     let outcome = orchestrate_one_shot(args, &out_path)?;
     print_capture_result(&outcome.0, outcome.1, &outcome.2, sample)
@@ -419,9 +426,11 @@ fn run_capture_worker(
     // parent_pid is reserved for an optional parent-liveness backup; pipe EOF
     // already covers parent death, so it is currently unused.
     let _ = parent_pid;
+    // Connect before starting so startup failures close the pipe instead of
+    // leaving the parent permanently blocked in accept().
+    let (reader, mut writer) = orchestrate::connect_worker(pipe)?;
     let session = core::CaptureSession::start(make_loader(), spec, limits, out_path)
         .map_err(|e| anyhow::anyhow!(loader::describe_error(&e)))?;
-    let (reader, mut writer) = orchestrate::connect_worker(pipe)?;
 
     worker::run_worker(Box::new(session), reader, &mut writer)
         .map_err(|e| anyhow::anyhow!("worker loop: {e}"))?;
@@ -476,7 +485,7 @@ fn parse_stopped_reason(s: &str) -> core::StoppedReason {
 /// Builds the argv for an elevated `procmon-cli capture ... --control-pipe`
 /// child from the RAW capture parameters. Forwards `filter`/`launch`/`monitor`
 /// verbatim so the worker re-parses them identically — nothing is lost. Shared
-/// by the CLI (`cmd_capture` path c) and MCP (`background_worker_args`).
+/// by the CLI and the restricted MCP front-end.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_worker_args(
     names: &[String],
@@ -488,7 +497,6 @@ pub(crate) fn build_worker_args(
     max_mb: usize,
     out_path: &std::path::Path,
     filter: Option<&str>,
-    background: bool,
 ) -> Vec<String> {
     let mut a = vec!["capture".to_string()];
     for n in names {
@@ -514,11 +522,8 @@ pub(crate) fn build_worker_args(
         a.push("--filter".into());
         a.push(f.to_string());
     }
-    // Background mode means "until stopped" — use a very large duration; the
-    // parent stops it via the pipe.
-    let secs = if background { u64::MAX / 2 } else { duration };
     a.push("--duration".into());
-    a.push(secs.to_string());
+    a.push(duration.to_string());
     a.push("--max-mb".into());
     a.push(max_mb.to_string());
     a.push("--out".into());
@@ -528,31 +533,31 @@ pub(crate) fn build_worker_args(
     a
 }
 
-/// MCP wrapper: build worker argv for a background (`start_capture`) session.
-#[cfg(windows)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn background_worker_args(
-    names: &[String],
-    pids: &[u32],
-    include_children: bool,
-    launch: Option<&str>,
-    monitor: &[String],
-    max_mb: usize,
-    out_path: &std::path::Path,
-    filter: Option<&str>,
-) -> Vec<String> {
-    build_worker_args(
-        names,
-        pids,
-        include_children,
-        launch,
-        monitor,
-        /*duration ignored in background*/ 0,
-        max_mb,
-        out_path,
-        filter,
-        true,
-    )
+#[test]
+fn scoped_worker_arguments_round_trip_without_broadening() {
+    let mut args = build_worker_args(
+        &[],
+        &[1234],
+        false,
+        None,
+        &["file".to_string()],
+        10,
+        32,
+        std::path::Path::new("test.pml"),
+        None,
+    );
+    args.extend(["--expected-created", "42", "--control-pipe", "test"].map(String::from));
+    let cli = Cli::try_parse_from(std::iter::once("procmon-cli".to_string()).chain(args)).unwrap();
+    let Command::Capture {
+        pids, expected_created, no_children, launch, names, monitor, duration, max_mb, ..
+    } = cli.command else {
+        panic!("expected capture command");
+    };
+    assert_eq!(pids, [1234]);
+    assert_eq!(expected_created, Some(42));
+    assert!(no_children && launch.is_none() && names.is_empty());
+    assert_eq!(monitor, ["file"]);
+    assert_eq!((duration, max_mb), (10, 32));
 }
 
 /// Re-opens the produced PML and prints the standard capture result JSON.

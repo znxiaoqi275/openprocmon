@@ -18,6 +18,7 @@ mod ipc;
 mod loader;
 mod mcp;
 mod orchestrate;
+mod service;
 mod target;
 mod worker;
 
@@ -193,6 +194,15 @@ enum Command {
     DriverStatus,
     /// Serve the Model Context Protocol over stdio (for AI agents).
     Mcp,
+    /// Run as the restricted local Windows capture service (installed once by Admin).
+    Service {
+        /// Windows SID of the single local user allowed to connect to the service pipe.
+        #[arg(long = "allowed-sid")]
+        allowed_sid: String,
+        /// Run interactively in the current console instead of registering with Windows SCM.
+        #[arg(long)]
+        console: bool,
+    },
 }
 
 /// The `--pml <path>` source shared by the analysis commands.
@@ -337,6 +347,10 @@ fn run() -> Result<()> {
         Command::Vocab => print(&core::filter_vocab()),
         Command::DriverStatus => print(&driver_status()),
         Command::Mcp => mcp::serve(),
+        Command::Service {
+            allowed_sid,
+            console,
+        } => service::run_service_command(allowed_sid, console),
     }
 }
 
@@ -583,11 +597,17 @@ fn print_capture_result(
 /// Driver reachability + elevation + capability matrix.
 fn driver_status() -> serde_json::Value {
     let running = procmon_sdk::MonitorController::connect().is_ok();
+    let service_available = service::is_service_available();
     serde_json::json!({
         "elevated": elevate::is_elevated(),
         "driver_running": running,
+        "service_available": service_available,
         "tools": elevate::capability_matrix(),
-        "note": "Live capture needs admin; when unelevated `capture` auto-RunAs (UAC). PML analysis never needs elevation.",
+        "note": if service_available {
+            "Restricted local capture service is running; MCP live capture works without UAC. PML analysis never needs elevation."
+        } else {
+            "Live capture needs admin; when unelevated `capture` auto-RunAs (UAC). Install the OpenProcMonCapture service to avoid repeated UAC prompts."
+        },
     })
 }
 

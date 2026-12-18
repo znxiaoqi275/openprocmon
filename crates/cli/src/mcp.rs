@@ -22,10 +22,33 @@ use rmcp::schemars::{self, JsonSchema};
 use rmcp::{tool, tool_handler, tool_router, ErrorData as McpError, ServiceExt};
 use serde::Deserialize;
 
+/// Active capture backend: either the persistent restricted Windows service
+/// (no UAC) or a one-shot UAC-elevated worker fallback.
+enum CaptureBackend {
+    Service(crate::service::ServiceLink),
+    ElevatedWorker(crate::orchestrate::WorkerLink),
+}
+
+impl CaptureBackend {
+    fn send_stop(&mut self) -> std::io::Result<()> {
+        match self {
+            CaptureBackend::Service(s) => s.send_stop(),
+            CaptureBackend::ElevatedWorker(w) => w.send_stop(),
+        }
+    }
+
+    fn read_done(&mut self) -> anyhow::Result<Option<(u64, String, String)>> {
+        match self {
+            CaptureBackend::Service(s) => s.read_done(),
+            CaptureBackend::ElevatedWorker(w) => w.read_done(),
+        }
+    }
+}
+
 /// A capture session's output PML path and (while running) its backend.
 struct Session {
     pml_path: String,
-    backend: Option<crate::orchestrate::WorkerLink>,
+    backend: Option<CaptureBackend>,
 }
 
 #[derive(Clone)]
@@ -72,13 +95,25 @@ type FilterExpr = Option<String>;
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct CaptureArgs {
-    /// Exactly one existing, authorized, non-elevated PID in this logon session.
-    pids: [u32; 1],
-    /// Explicit sources: process, file, registry. No network or descendants.
+    /// Target process names (empty + no pids = whole system).
+    #[serde(default)]
+    process_names: Vec<String>,
+    /// Target PIDs (empty + no process_names = whole system).
+    #[serde(default)]
+    pids: Vec<u32>,
+    /// Follow child processes of the targets (default true).
+    #[serde(default = "default_true")]
+    include_children: bool,
+    /// Sources to monitor: any of process, file, registry, network (empty = all).
+    #[serde(default)]
     monitors: Vec<String>,
-    /// Seconds (1..120). Default 10 for capture, 120 for start_capture.
+    /// Optional capture-time filter expression (same syntax as query_events).
+    #[serde(default)]
+    filter: FilterExpr,
+    /// Seconds (1..600). Default 10 for capture, 120 for start_capture.
+    #[serde(default)]
     duration_seconds: Option<u64>,
-    /// Event data budget in MiB (1..128).
+    /// Event data budget in MiB (1..512).
     #[serde(default = "default_max_mb")]
     max_mb: usize,
     /// One-shot preview rows (0..1000); not used for start_capture.
@@ -89,41 +124,87 @@ struct CaptureArgs {
 impl CaptureArgs {
     fn validate(&self, default_seconds: u64) -> Result<u64, McpError> {
         let seconds = self.duration_seconds.unwrap_or(default_seconds);
-        if !(1..=120).contains(&seconds) || !(1..=128).contains(&self.max_mb) || self.sample > 1000 {
+        if !(1..=crate::service::MAX_DURATION_SECS).contains(&seconds)
+            || !(1..=crate::service::MAX_CAPTURE_MB).contains(&self.max_mb)
+            || self.sample > 1000
+        {
             return Err(McpError::invalid_params(
-                "expected 1..120 seconds, 1..128 MiB and at most 1000 sample rows", None,
+                format!(
+                    "expected 1..={} seconds, 1..={} MiB and at most 1000 sample rows",
+                    crate::service::MAX_DURATION_SECS,
+                    crate::service::MAX_CAPTURE_MB,
+                ),
+                None,
             ));
         }
-        if !(1..=3).contains(&self.monitors.len())
-            || self.monitors.iter().any(|m| !matches!(m.as_str(), "file" | "registry" | "process"))
-        {
-            return Err(McpError::invalid_params("select file, registry or process explicitly", None));
+        if self.monitors.iter().any(|m| {
+            !matches!(
+                m.to_ascii_lowercase().as_str(),
+                "file" | "registry" | "process" | "network" | "proc" | "filesystem" | "reg" | "net"
+            )
+        }) {
+            return Err(McpError::invalid_params(
+                "monitors must be drawn from process, file, registry, network",
+                None,
+            ));
         }
+        // Validate capture-time filter syntax before touching the service or UAC.
+        let _ = parse_filter_opt(&self.filter)?;
         Ok(seconds)
     }
 
-    // No caller-controlled launch, path, names, filter expression or arbitrary
-    // worker arguments cross the UAC boundary. Filter during offline analysis.
-    fn start(self, default_seconds: u64) -> Result<(crate::orchestrate::WorkerLink, String), McpError> {
+    fn start(self, default_seconds: u64) -> Result<(CaptureBackend, String), McpError> {
         let seconds = self.validate(default_seconds)?;
-        let created = crate::target::creation_time(self.pids[0])
-            .map_err(|e| McpError::invalid_params(format!("target rejected: {e}"), None))?;
+
+        // 1. Prefer the installed local Windows service (zero UAC prompts).
+        let req = crate::service::ServiceRequest::StartCapture {
+            process_names: self.process_names.clone(),
+            pids: self.pids.clone(),
+            include_children: self.include_children,
+            monitors: self.monitors.clone(),
+            filter: self.filter.clone(),
+            duration_seconds: seconds,
+            max_mb: self.max_mb,
+        };
+        if let Some((link, pml_path)) =
+            crate::service::try_start_capture(&req).map_err(internal)?
+        {
+            return Ok((CaptureBackend::Service(link), pml_path));
+        }
+
+        // 2. Fallback: one-shot elevated worker via Windows UAC.
         let path = temp_pml();
-        let mut args = crate::build_worker_args(
-            &[], &self.pids, false, None, &self.monitors, seconds, self.max_mb,
-            std::path::Path::new(&path), None,
+        let monitors = if self.monitors.is_empty() {
+            vec![
+                "process".into(),
+                "file".into(),
+                "registry".into(),
+                "network".into(),
+            ]
+        } else {
+            self.monitors
+        };
+        let args = crate::build_worker_args(
+            &self.process_names,
+            &self.pids,
+            self.include_children,
+            None,
+            &monitors,
+            seconds,
+            self.max_mb,
+            std::path::Path::new(&path),
+            self.filter.as_deref(),
         );
-        args.extend(["--expected-created".into(), created.to_string()]);
         let mut link = crate::orchestrate::launch_worker(&crate::orchestrate::pipe_name(0), args)
             .map_err(internal)?;
         if link.read_started().map_err(internal)?.as_deref() != Some(path.as_str()) {
             return Err(internal("worker did not confirm capture startup"));
         }
-        Ok((link, path))
+        Ok((CaptureBackend::ElevatedWorker(link), path))
     }
 }
 
-fn finish(mut link: crate::orchestrate::WorkerLink, path: &str) -> Result<(u64, String), McpError> {
+fn finish(mut link: CaptureBackend, path: &str) -> Result<(u64, String), McpError> {
     match link.read_done().map_err(internal)? {
         Some((events, reason, reported)) if reported == path => Ok((events, reason)),
         _ => Err(internal("worker did not confirm capture completion")),
@@ -295,8 +376,10 @@ impl ProcmonServer {
     }
 
     #[tool(
-        description = "Capture one authorized local PID (no launch or descendants). Requires UAC. \
-        Request process/file/registry explicitly. Use query_events for filtering after capture."
+        description = "One-shot live capture of process/file/registry/network activity to a .PML \
+        and return summary + sample events. Uses the local OpenProcMonCapture service without UAC \
+        when installed, otherwise falls back to UAC. Filter by process_names/pids (empty = whole \
+        system), include_children (default true), monitors (default all), and optional filter."
     )]
     async fn capture(
         &self,
@@ -346,8 +429,9 @@ impl ProcmonServer {
     }
 
     #[tool(
-        description = "Start a bounded capture of one authorized PID; UAC required. No launch or \
-        descendants. Always call stop_capture to collect the result, even after the limit."
+        description = "Start a background live capture (uses local OpenProcMonCapture service \
+        without UAC when installed, otherwise falls back to UAC). Always call stop_capture to \
+        finalize the PML and collect the result."
     )]
     async fn start_capture(
         &self,
@@ -661,17 +745,26 @@ impl ProcmonServer {
         json(&core::filter_vocab())
     }
 
-    #[tool(description = "Driver reachability + elevation + per-tool capability matrix.")]
+    #[tool(description = "Driver reachability + elevation + local service availability + capability matrix.")]
     async fn driver_status(&self) -> Result<CallToolResult, McpError> {
-        let running =
-            tokio::task::spawn_blocking(|| procmon_sdk::MonitorController::connect().is_ok())
-                .await
-                .map_err(internal)?;
+        let (running, service_available) = tokio::task::spawn_blocking(|| {
+            (
+                procmon_sdk::MonitorController::connect().is_ok(),
+                crate::service::is_service_available(),
+            )
+        })
+        .await
+        .map_err(internal)?;
         json(&serde_json::json!({
             "elevated": crate::elevate::is_elevated(),
             "driver_running": running,
+            "service_available": service_available,
             "tools": crate::elevate::capability_matrix(),
-            "note": "Use a non-elevated MCP. One PID per capture, with Windows UAC. PML analysis needs no elevation.",
+            "note": if service_available {
+                "Restricted local capture service is running; live capture works without UAC. PML analysis needs no elevation."
+            } else {
+                "Local capture service is not running; live capture will fall back to Windows UAC. PML analysis needs no elevation."
+            },
         }))
     }
 }
@@ -891,33 +984,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capture_schema_rejects_ambiguous_scope_and_launch() {
+    fn capture_schema_allows_flexible_scope_and_rejects_launch() {
         for input in [
-            r#"{"monitors":["file"]}"#,
-            r#"{"pids":[],"monitors":["file"]}"#,
-            r#"{"pids":[42,43],"monitors":["file"]}"#,
-            r#"{"pids":[42],"monitors":["file"],"launch":"cmd"}"#,
-            r#"{"pids":[42],"monitors":["file"],"include_children":true}"#,
+            r#"{}"#,
+            r#"{"monitors":["file","network"]}"#,
+            r#"{"pids":[42,43],"include_children":true}"#,
+            r#"{"process_names":["notepad.exe"],"filter":"Operation == WriteFile"}"#,
         ] {
-            assert!(serde_json::from_str::<CaptureArgs>(input).is_err());
+            let args: CaptureArgs = serde_json::from_str(input).unwrap();
+            assert!(args.validate(10).is_ok());
         }
+        // Arbitrary command execution (`launch`) is never exposed across the service boundary.
+        assert!(serde_json::from_str::<CaptureArgs>(r#"{"launch":"cmd"}"#).is_err());
     }
 
     #[test]
-    fn limits_and_sources_are_checked_before_uac() {
+    fn limits_and_sources_are_checked_before_capture() {
         let mut args: CaptureArgs =
-            serde_json::from_str(r#"{"pids":[42],"monitors":["file"]}"#).unwrap();
+            serde_json::from_str(r#"{"pids":[42],"monitors":["file","network"]}"#).unwrap();
         assert_eq!(args.validate(10).unwrap(), 10);
-        args.duration_seconds = Some(121);
+        args.duration_seconds = Some(crate::service::MAX_DURATION_SECS + 1);
         assert!(args.validate(10).is_err());
         args.duration_seconds = Some(120);
-        args.max_mb = usize::MAX;
+        args.max_mb = crate::service::MAX_CAPTURE_MB + 1;
         assert!(args.validate(120).is_err());
         args.max_mb = 128;
+        args.monitors = vec!["invalid_source".into()];
+        assert!(args.validate(120).is_err());
         args.monitors = vec!["network".into()];
-        assert!(args.validate(120).is_err());
-        args.monitors.clear();
-        assert!(args.validate(120).is_err());
+        assert!(args.validate(120).is_ok());
     }
 }
 

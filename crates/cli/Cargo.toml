@@ -29,11 +29,17 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std"] }
 # Self-elevation orchestration (procmon-cli mcp / capture when unelevated):
 # duplex named pipe between the unelevated parent and the elevated worker.
 interprocess = "2"
-# Win32: ShellExecuteExW (runas), token elevation check, WaitForSingleObject.
+# Win32: ShellExecuteExW (runas), token elevation check, WaitForSingleObject,
+# Windows Service Control Manager, Named Pipes + SDDL DACL.
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Threading",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Pipes",
+    "Win32_System_Services",
+    "Win32_System_IO",
+    "Win32_Storage_FileSystem",
 ] }
